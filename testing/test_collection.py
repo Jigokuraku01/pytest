@@ -2086,6 +2086,90 @@ class TestOverlappingCollectionArguments:
             consecutive=True,
         )
 
+    def test_testpaths_with_norecursedirs(self, pytester: Pytester) -> None:
+        """Explicit testpaths still apply when recursion is disabled (#12605)."""
+        pytester.makeini(
+            """
+            [pytest]
+            testpaths = . plugins plugins/tests modules
+            norecursedirs = *
+            """
+        )
+        pytester.makepyfile(
+            **{
+                "test_root.py": "def test_root(): pass",
+                "plugins/test_plugin.py": "def test_plugin(): pass",
+                "plugins/tests/test_nested.py": "def test_nested(): pass",
+                "plugins/disabled/test_disabled.py": "def test_disabled(): assert False",
+                "modules/test_module.py": "def test_module(): pass",
+            }
+        )
+
+        result = pytester.runpytest("-v")
+        result.stdout.fnmatch_lines(
+            [
+                "test_root.py::test_root PASSED*",
+                "plugins/test_plugin.py::test_plugin PASSED*",
+                "plugins/tests/test_nested.py::test_nested PASSED*",
+                "modules/test_module.py::test_module PASSED*",
+            ]
+        )
+        result.assert_outcomes(passed=4)
+
+    @pytest.mark.parametrize("parent_first", [True, False])
+    @pytest.mark.parametrize("options, expected", [((), 3), (("--ignore=pkg/src",), 2)])
+    def test_explicit_tests_below_norecursedirs(
+        self,
+        pytester: Pytester,
+        parent_first: bool,
+        options: tuple[str, ...],
+        expected: int,
+    ) -> None:
+        """An explicit selection in an ignored subtree doesn't select its siblings."""
+        pytester.makeini("[pytest]\nnorecursedirs = generated*")
+        pytester.makepyfile(
+            **{
+                "pkg/__init__.py": "",
+                "pkg/src/test_other.py": "def test_other(): pass",
+                "pkg/src/generated1/test_hidden.py": "def test_hidden(): assert False",
+                "pkg/src/generated1/unit/test_use.py": """
+                    def test_selected(): pass
+                    def test_unselected(): assert False
+                """,
+                "pkg/unit/test_regular.py": "def test_regular(): pass",
+            }
+        )
+        selected = "pkg/src/generated1/unit/test_use.py::test_selected"
+        args = ["pkg", selected, selected, "pkg/unit"]
+        if not parent_first:
+            args.reverse()
+
+        result = pytester.runpytest("-v", *options, *args)
+        result.stdout.fnmatch_lines_random(
+            [f"{selected} PASSED*", "pkg/unit/test_regular.py::test_regular PASSED*"]
+        )
+        result.assert_outcomes(passed=expected)
+
+    def test_ignore_collect_allows_recursion(self, pytester: Pytester) -> None:
+        """A conftest can allow recursion even when norecursedirs matches."""
+        pytester.makeini("[pytest]\nnorecursedirs = generated*")
+        pytester.makepyfile(
+            **{
+                "src/conftest.py": """
+                    def pytest_ignore_collect(collection_path):
+                        if collection_path.name == "generated":
+                            return False
+                """,
+                "src/generated/test_use.py": """
+                    def test_selected(): pass
+                    def test_extra(): pass
+                """,
+            }
+        )
+
+        result = pytester.runpytest(".", "src/generated/test_use.py::test_selected")
+        result.assert_outcomes(passed=2)
+
     def test_multiple_nested_paths(self, pytester: Pytester) -> None:
         """Test that 'pytest a/b a a/b/c' collects all tests from 'a'."""
         pytester.makepyfile(
