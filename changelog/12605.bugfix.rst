@@ -1,0 +1,1 @@
+Fixed pytest silently skipping tests explicitly selected on the command line or in :confval:`testpaths` when a parent directory was also selected and :confval:`norecursedirs` prevented recursion.

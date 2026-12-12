@@ -620,6 +620,7 @@ class Session(nodes.Collector):
         self.trace = config.trace.root.get("collection")
         self._initialpaths: frozenset[Path] = frozenset()
         self._initialpaths_with_parents: frozenset[Path] = frozenset()
+        self._norecurse_paths: set[Path] = set()
         self._notfound: list[tuple[str, Sequence[nodes.Collector]]] = []
         self._initial_parts: list[CollectionArgument] = []
         self._collection_cache: dict[nodes.Collector, CollectReport] = {}
@@ -825,7 +826,7 @@ class Session(nodes.Collector):
             initialpaths: list[Path] = []
             initialpaths_with_parents: list[Path] = []
 
-            collection_args = [
+            self._initial_parts = [
                 resolve_collection_argument(
                     self.config.invocation_params.dir,
                     arg,
@@ -835,12 +836,6 @@ class Session(nodes.Collector):
                 )
                 for i, arg in enumerate(args)
             ]
-
-            if not self.config.getoption("keepduplicates"):
-                # Normalize the collection arguments -- remove duplicates and overlaps.
-                self._initial_parts = normalize_collection_arguments(collection_args)
-            else:
-                self._initial_parts = collection_args
 
             for collection_argument in self._initial_parts:
                 initialpaths.append(collection_argument.path)
@@ -923,7 +918,33 @@ class Session(nodes.Collector):
             self._collection_cache[node] = rep
             return rep, False
 
+    def _ignore_directory(self, path: Path) -> bool:
+        if not path.is_dir():
+            return False
+        # Use the same conftests as the directory collector. Intermediate
+        # parents of initial paths may not have been visited yet.
+        config = self.config
+        config.pluginmanager._loadconftestmodules(
+            path.parent,
+            config.getoption("importmode"),
+            rootpath=config.rootpath,
+            consider_namespace_packages=config.getini("consider_namespace_packages"),
+        )
+        ihook = self.gethookproxy(path.parent)
+        return bool(ihook.pytest_ignore_collect(collection_path=path, config=config))
+
     def collect(self) -> Iterator[nodes.Item | nodes.Collector]:
+        if self.config.getoption("keepduplicates"):
+            self._norecurse_paths = set()
+        else:
+            # Keep all explicit directories in _initialpaths_with_parents
+            # so their ignore hooks aren't called a second time.
+            parts, self._norecurse_paths = normalize_collection_arguments(
+                self._initial_parts, functools.cache(self._ignore_directory)
+            )
+            self._initial_parts = parts
+            self._initialpaths = frozenset(arg.path for arg in parts)
+
         # This is a cache for the root directories of the initial paths.
         # We can't use collection_cache for Session because of its special
         # role as the bootstrapping collector.
@@ -1059,6 +1080,14 @@ class Session(nodes.Collector):
             rep, duplicate = self._collect_one_node(node, handle_dupes)
             if rep.passed:
                 for subnode in rep.result:
+                    # Explicit arguments bypass ignore checks while resolving
+                    # their paths. Don't recurse into them again from a parent.
+                    if (
+                        self._norecurse_paths
+                        and isinstance(subnode, nodes.Directory)
+                        and subnode.path in self._norecurse_paths
+                    ):
+                        continue
                     yield from self.genitems(subnode)
             if not duplicate:
                 node.ihook.pytest_collectreport(report=rep)
@@ -1214,29 +1243,50 @@ def is_collection_argument_subsumed_by(
     return True
 
 
+def _first_ignored_dir(
+    parent: Path, path: Path, ignore_directory: Callable[[Path], bool]
+) -> Path | None:
+    """Return the first directory which stops discovery from parent to path."""
+    for name in path.relative_to(parent).parts:
+        parent /= name
+        if ignore_directory(parent):
+            return parent
+    return None
+
+
 def normalize_collection_arguments(
     collection_args: Sequence[CollectionArgument],
-) -> list[CollectionArgument]:
+    ignore_directory: Callable[[Path], bool],
+) -> tuple[list[CollectionArgument], set[Path]]:
     """Normalize collection arguments to eliminate overlapping paths and parts.
 
     Detects when collection arguments overlap in either paths or parts and only
     keeps the shorter prefix, or the earliest argument if duplicate, preserving
-    order. The result is prefix-free.
+    order. When an ignore hook blocks recursion, keep the nested argument
+    and return the directories to skip when collecting its ancestors.
     """
     # A quadratic algorithm is not acceptable since large inputs are possible.
     # So this uses an O(n*log(n)) algorithm which takes advantage of the
-    # property that after sorting, a collection argument will immediately
-    # precede collection arguments it subsumes. An O(n) algorithm is not worth
-    # it.
+    # property that after sorting, all arguments subsumed by a collection
+    # argument immediately follow it.
     collection_args_sorted = sorted(
         collection_args,
         key=lambda arg: (arg.path, arg.parts, arg.parametrization or ""),
     )
     normalized: list[CollectionArgument] = []
-    last_kept = None
+    ancestors: list[CollectionArgument] = []
+    norecurse_paths: set[Path] = set()
     for arg in collection_args_sorted:
-        if last_kept is None or not is_collection_argument_subsumed_by(arg, last_kept):
-            normalized.append(arg)
-            last_kept = arg
+        # A previous argument may still cover siblings of a nested argument
+        # which was kept because of an ignored directory.
+        while ancestors and not is_collection_argument_subsumed_by(arg, ancestors[-1]):
+            ancestors.pop()
+        if ancestors:
+            blocked = _first_ignored_dir(ancestors[-1].path, arg.path, ignore_directory)
+            if blocked is None:
+                continue
+            norecurse_paths.add(blocked)
+        normalized.append(arg)
+        ancestors.append(arg)
     normalized.sort(key=lambda arg: arg.original_index)
-    return normalized
+    return normalized, norecurse_paths
